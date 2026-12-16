@@ -2,6 +2,8 @@
 {% block title %}Registration Confirmed!{% endblock %}
 
 {% block content %}
+{# The QR image is already in this row, so embed it rather than making the browser request it separately. #}
+{% set qr_src = reg.qr_code or url_for('get_qr', reg_id=reg.id) %}
 <div class="confirmation-page">
   <div class="confirmation-card">
     <div class="success-icon">✅</div>
@@ -41,7 +43,7 @@
           </div>
         </div>
         <div class="ticket-qr">
-          <img src="{{ url_for('get_qr', reg_id=reg.id) }}" alt="Your QR Code" />
+          <img src="{{ qr_src }}" alt="Your QR Code" />
           <p>Scan at entry</p>
         </div>
       </div>
@@ -49,7 +51,7 @@
     </div>
 
     <div class="confirmation-actions">
-      <a href="{{ url_for('get_qr', reg_id=reg.id) }}" download="event_qr.png" class="btn-primary">⬇ Download QR Code</a>
+      <a href="{{ qr_src }}" download="event_qr.png" class="btn-primary">⬇ Download QR Code</a>
       <a href="{{ url_for('index') }}" class="btn-outline">Browse More Events</a>
     </div>
 

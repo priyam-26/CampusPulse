@@ -91,6 +91,22 @@ if (navToggle && navLinks) {
   });
 }
 
+// Show progress on login and registration, and block double submits
+document.querySelectorAll('.auth-form, .reg-form').forEach(form => {
+  const button = form.querySelector('button[type="submit"]');
+  if (!button) return;
+  const label = button.innerHTML;
+  form.addEventListener('submit', () => {
+    button.disabled = true;
+    button.textContent = 'Please wait…';
+  });
+  // Restore the button if the user comes back with the Back button
+  window.addEventListener('pageshow', () => {
+    button.disabled = false;
+    button.innerHTML = label;
+  });
+});
+
 // Password show/hide toggle (login pages)
 document.querySelectorAll('.password-toggle').forEach(btn => {
   btn.addEventListener('click', () => {

@@ -1,7 +1,6 @@
-from flask import Flask, render_template, request, redirect, url_for, jsonify, send_file, session, flash, abort
+from flask import Flask, render_template, request, redirect, url_for, jsonify, send_file, session, flash, abort, g, has_request_context
 import psycopg2
 import psycopg2.extras
-import qrcode
 import os
 import csv
 import io
@@ -9,13 +8,11 @@ import json
 import re
 import uuid
 import base64
+import hashlib
+import queue
+import time as clock
 from datetime import datetime, timedelta, timezone
-from reportlab.lib.pagesizes import A4
-from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-from reportlab.lib.units import inch
-from functools import wraps
+from functools import wraps, lru_cache
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -47,6 +44,29 @@ app.config.update(
 # base.html's <meta name="csrf-token"> and script.js).
 csrf = CSRFProtect(app)
 
+# ─── Static File Caching ─────────────────────────────────────────────────────
+# Static URLs carry a hash of the file's contents (style.css?v=1a2b3c), so
+# browsers and Vercel's CDN can keep them for a year and still pick up a new
+# version as soon as the file changes.
+@lru_cache(maxsize=None)
+def _file_hash(filename):
+    try:
+        with open(os.path.join(app.static_folder, filename), 'rb') as fh:
+            return hashlib.md5(fh.read()).hexdigest()[:8]
+    except OSError:
+        return None
+
+@app.url_defaults
+def add_static_version(endpoint, values):
+    if endpoint == 'static' and 'filename' in values:
+        values['v'] = _file_hash(values['filename'])
+
+@app.after_request
+def cache_static(response):
+    if request.endpoint == 'static' and request.args.get('v') and response.status_code == 200:
+        response.headers['Cache-Control'] = 'public, max-age=31536000, s-maxage=31536000, immutable'
+    return response
+
 # Supabase Postgres connection string, e.g.
 # postgresql://postgres.xxxx:PASSWORD@aws-0-region.pooler.supabase.com:6543/postgres
 # IMPORTANT: use Supabase's *pooled* (pgbouncer, port 6543) connection string here,
@@ -67,11 +87,51 @@ STAFF_PASSWORD = os.environ.get('STAFF_PASSWORD')
 
 # ─── Database Setup ────────────────────────────────────────────────────────────
 
+# Opening a connection to a hosted database costs several network round trips
+# (TCP, TLS, login), so finished connections are kept and reused.
+_idle_connections = queue.LifoQueue(maxsize=4)
+MAX_IDLE_SECONDS = 60
+
+def _connect():
+    return psycopg2.connect(DATABASE_URL, sslmode='require', connect_timeout=10)
+
+def _checkout():
+    """Returns (connection, was_reused)."""
+    while True:
+        try:
+            conn, idle_since = _idle_connections.get_nowait()
+        except queue.Empty:
+            return _connect(), False
+        if not conn.closed and clock.monotonic() - idle_since < MAX_IDLE_SECONDS:
+            return conn, True
+        conn.close()
+
 class DBWrapper:
     def __init__(self):
-        self.conn = psycopg2.connect(DATABASE_URL, sslmode='require')
+        self.conn, self.may_be_stale = _checkout()
+        self._set_mode()
+
+    def _set_mode(self):
+        # Page views only read, so skip the extra BEGIN/ROLLBACK round trips.
+        # Anything that writes (POST, startup) still runs in a transaction.
+        self.conn.autocommit = has_request_context() and request.method in ('GET', 'HEAD')
 
     def execute(self, query, params=()):
+        try:
+            cur = self._run(query, params)
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            if not self.may_be_stale:
+                raise
+            # The server dropped a reused connection while it sat idle.
+            # Nothing has run on it yet, so it is safe to retry on a new one.
+            self.conn.close()
+            self.conn = _connect()
+            self._set_mode()
+            cur = self._run(query, params)
+        self.may_be_stale = False
+        return cur
+
+    def _run(self, query, params):
         cur = self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute(query, params)
         return cur
@@ -83,15 +143,38 @@ class DBWrapper:
         self.conn.rollback()
 
     def close(self):
-        self.conn.close()
+        """Hands the connection back for reuse."""
+        conn, self.conn = self.conn, None
+        if conn is None or conn.closed:
+            return
+        try:
+            if conn.status != psycopg2.extensions.STATUS_READY:
+                conn.rollback()
+            _idle_connections.put_nowait((conn, clock.monotonic()))
+        except (psycopg2.Error, queue.Full):
+            conn.close()
 
 def get_db():
-    return DBWrapper()
+    db = DBWrapper()
+    if has_request_context():
+        g.setdefault('dbs', []).append(db)
+    return db
+
+@app.teardown_request
+def release_db(_exc):
+    # Safety net for requests that failed before calling close().
+    for db in g.pop('dbs', []):
+        db.close()
 
 def init_db():
-    conn = get_db()
+    # Collected and sent as one batch: one network round trip instead of a dozen.
+    statements, values = [], []
 
-    conn.execute('''CREATE TABLE IF NOT EXISTS events (
+    def add(sql, params=()):
+        statements.append(sql)
+        values.extend(params)
+
+    add('''CREATE TABLE IF NOT EXISTS events (
         id SERIAL PRIMARY KEY,
         name TEXT NOT NULL,
         description TEXT,
@@ -106,9 +189,9 @@ def init_db():
     # Coordinator — added after initial launch, so patched in with
     # IF NOT EXISTS the same way the admin lockout columns are below.
     # Existing rows get an empty string; the form requires it going forward.
-    conn.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS coordinator TEXT NOT NULL DEFAULT ''")
+    add("ALTER TABLE events ADD COLUMN IF NOT EXISTS coordinator TEXT NOT NULL DEFAULT ''")
 
-    conn.execute('''CREATE TABLE IF NOT EXISTS registrations (
+    add('''CREATE TABLE IF NOT EXISTS registrations (
         id SERIAL PRIMARY KEY,
         event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
         student_name TEXT NOT NULL,
@@ -121,9 +204,9 @@ def init_db():
 
     # Email used to be required; it's now optional on the registration form.
     # DROP NOT NULL is safe to re-run every startup even once already dropped.
-    conn.execute('ALTER TABLE registrations ALTER COLUMN email DROP NOT NULL')
+    add('ALTER TABLE registrations ALTER COLUMN email DROP NOT NULL')
 
-    conn.execute('''CREATE TABLE IF NOT EXISTS attendance (
+    add('''CREATE TABLE IF NOT EXISTS attendance (
         id SERIAL PRIMARY KEY,
         registration_id INTEGER NOT NULL UNIQUE REFERENCES registrations(id) ON DELETE CASCADE,
         event_id INTEGER NOT NULL,
@@ -132,7 +215,7 @@ def init_db():
         checked_in_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
 
-    conn.execute('''CREATE TABLE IF NOT EXISTS admins (
+    add('''CREATE TABLE IF NOT EXISTS admins (
         id SERIAL PRIMARY KEY,
         username TEXT UNIQUE NOT NULL,
         password TEXT NOT NULL
@@ -140,13 +223,13 @@ def init_db():
 
     # Login lockout bookkeeping — added with IF NOT EXISTS so this also
     # patches databases created before this feature existed.
-    conn.execute('ALTER TABLE admins ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0')
-    conn.execute('ALTER TABLE admins ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP')
+    add('ALTER TABLE admins ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0')
+    add('ALTER TABLE admins ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP')
 
     # Seed / refresh the admin account from env vars. Password is hashed —
     # never stored or compared in plain text.
     if ADMIN_USERNAME and ADMIN_PASSWORD:
-        conn.execute(
+        add(
             '''INSERT INTO admins (username, password) VALUES (%s, %s)
                ON CONFLICT (username) DO UPDATE SET password = EXCLUDED.password''',
             (ADMIN_USERNAME, generate_password_hash(ADMIN_PASSWORD))
@@ -155,7 +238,7 @@ def init_db():
     # Staff table mirrors admins (same lockout bookkeeping), but is a
     # separate table so a staff account can never accidentally end up with
     # admin-panel access just because the code path is shared.
-    conn.execute('''CREATE TABLE IF NOT EXISTS staff (
+    add('''CREATE TABLE IF NOT EXISTS staff (
         id SERIAL PRIMARY KEY,
         username TEXT UNIQUE NOT NULL,
         password TEXT NOT NULL,
@@ -164,12 +247,17 @@ def init_db():
     )''')
 
     if STAFF_USERNAME and STAFF_PASSWORD:
-        conn.execute(
+        add(
             '''INSERT INTO staff (username, password) VALUES (%s, %s)
                ON CONFLICT (username) DO UPDATE SET password = EXCLUDED.password''',
             (STAFF_USERNAME, generate_password_hash(STAFF_PASSWORD))
         )
 
+    for table in ('registrations', 'attendance'):
+        add(f'CREATE INDEX IF NOT EXISTS {table}_event_id_idx ON {table} (event_id)')
+
+    conn = get_db()
+    conn.execute(';\n'.join(statements), values)
     conn.commit()
     conn.close()
 
@@ -309,6 +397,7 @@ def get_event_or_404(conn, event_id):
 
 def generate_qr_base64(registration_id, student_name, event_id):
     """Generate a QR code and return it as a base64 data URI."""
+    import qrcode  # imported here so other pages don't pay for it on cold start
     data = json.dumps({
         "registration_id": registration_id,
         "student_name": student_name,
@@ -344,9 +433,13 @@ def index():
 @app.route('/register/<int:event_id>', methods=['GET', 'POST'])
 def register(event_id):
     conn = get_db()
-    event = get_event_or_404(conn, event_id)
-
-    reg_count = conn.execute('SELECT COUNT(*) FROM registrations WHERE event_id = %s', (event_id,)).fetchone()['count']
+    event = conn.execute(
+        '''SELECT e.*, (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id) AS reg_count
+           FROM events e WHERE e.id = %s''', (event_id,)).fetchone()
+    if not event:
+        conn.close()
+        abort(404, description="Event not found.")
+    reg_count = event['reg_count']
 
     # Enforced here too, not just on the home page — share links and saved
     # URLs reach this route directly.
@@ -477,11 +570,12 @@ def _attempt_login(role, username, password):
         return False, f"Too many failed attempts. Try again in {wait_min} minute(s)."
 
     if account and check_password_hash(account['password'], password):
-        conn.execute(
-            f'UPDATE {table} SET failed_attempts=0, locked_until=NULL WHERE id=%s',
-            (account['id'],)
-        )
-        conn.commit()
+        if account['failed_attempts'] or account['locked_until']:
+            conn.execute(
+                f'UPDATE {table} SET failed_attempts=0, locked_until=NULL WHERE id=%s',
+                (account['id'],)
+            )
+            conn.commit()
         conn.close()
         return True, None
 
@@ -732,10 +826,7 @@ def event_registrations(event_id):
 @app.route('/admin/checkin')
 @checkin_access_required
 def checkin_page():
-    conn = get_db()
-    events = conn.execute('SELECT * FROM events ORDER BY date DESC').fetchall()
-    conn.close()
-    return render_template('checkin.html', events=events)
+    return render_template('checkin.html')
 
 @app.route('/admin/checkin/verify', methods=['POST'])
 @checkin_access_required
@@ -834,6 +925,12 @@ def export_pdf(event_id):
         WHERE r.event_id = %s
     ''', (event_id,)).fetchall()
     conn.close()
+
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4)
